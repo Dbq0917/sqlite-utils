@@ -1334,6 +1334,48 @@ The ``.convert()`` method accepts optional ``where=`` and ``where_args=`` parame
 
 These behave the same as the corresponding parameters to the :ref:`.rows_where() <python_api_rows>` method, so you can use ``?`` placeholders and a list of values instead of ``:named`` placeholders with a dictionary.
 
+.. _python_api_length_migration:
+
+Migrating unit-bearing length columns
+=====================================
+
+Older records sometimes store a length as a unit-bearing literal such as ``"128 cm"`` or ``"1.5 米"``.  The :mod:`sqlite_utils.length_migration` helpers read those values as plain numbers while still accepting values that are already numeric.
+
+Use :func:`sqlite_utils.length_migration.parse_length_value` for application-level reads:
+
+.. code-block:: python
+
+    from sqlite_utils.length_migration import parse_length_value
+
+    parse_length_value("128 cm")                      # 128
+    parse_length_value("1.5 米", target_unit="cm")  # 150
+    parse_length_value(128)                           # 128
+
+``target_unit=None`` removes the suffix and returns the numeric magnitude in the literal's own unit.  Pass a supported canonical unit such as ``"mm"``, ``"cm"``, ``"m"``, ``"in"``, ``"毫米"`` or ``"厘米"`` to normalize mixed units.  ``None`` remains ``None``; every non-null value that cannot be parsed raises :class:`~sqlite_utils.length_migration.LengthParseError`, so unreadable records are never silently converted to empty values.
+
+To migrate a whole column atomically, call :func:`sqlite_utils.length_migration.migrate_length_column`:
+
+.. code-block:: python
+
+    from sqlite_utils import Database
+    from sqlite_utils.length_migration import migrate_length_column
+
+    db = Database("ledger.db")
+    report = migrate_length_column(db, table="ledger", column="length", target_unit="cm")
+
+The function first scans every row and collects unreadable keys and raw values.  If any value is unreadable, it raises :class:`~sqlite_utils.length_migration.LengthMigrationValidationError` with a :class:`~sqlite_utils.length_migration.LengthMigrationReport` and does not write to the table.  Otherwise the normalized updates and the table rebuild that changes the declared column type run in one SQLite transaction.  A key collision, constraint failure or rebuild error rolls back the complete migration, including updates made earlier in the transaction.
+
+For a file database the migration enables WAL and sets ``busy_timeout``.  Readers can continue during the transaction; other writers wait for the normal SQLite write lock instead of the table being locked with an exclusive ``LOCK TABLE`` operation.  The default row key is the table primary key (or ``rowid``); use ``key_columns`` for another stable key or a composite key.
+
+The same operation is available from the command line:
+
+.. code-block:: bash
+
+    python -m sqlite_utils.length_migration ledger.db ledger length \
+        --target-unit cm --report length-migration-report.json
+
+Use ``--validate-only`` to scan and report without writing.  The repository includes ``scripts/benchmark_length_migration.py``, which builds 100,000 mixed-unit rows, checks the 1.5-second migration target, and measures rollback after a deliberate unique-key collision against the 30-millisecond cleanup target.
+
 .. _python_api_lookup_tables:
 
 Working with lookup tables

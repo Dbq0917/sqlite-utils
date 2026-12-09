@@ -115,3 +115,21 @@ sqlite_utils.utils.flatten
 --------------------------
 
 .. autofunction:: sqlite_utils.utils.flatten
+
+sqlite_utils.length_migration
+=============================
+
+.. autofunction:: sqlite_utils.length_migration.parse_length_value
+
+.. autofunction:: sqlite_utils.length_migration.migrate_length_column
+
+.. autofunction:: sqlite_utils.length_migration.register_length_reader
+
+.. autoclass:: sqlite_utils.length_migration.LengthMigrationReport
+   :members:
+
+.. autoclass:: sqlite_utils.length_migration.LengthMigrationValidationError
+   :members:
+
+.. autoclass:: sqlite_utils.length_migration.LengthParseError
+   :members:
