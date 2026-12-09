@@ -11,6 +11,7 @@ import pathlib
 import re
 import secrets
 import textwrap
+import time
 import uuid
 from collections import namedtuple
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
@@ -62,6 +63,10 @@ except ImportError:
 
 
 SQLITE_MAX_VARS = 999
+
+# SQLite's default SQLITE_MAX_LENGTH compile-time setting. TEXT values are
+# stored as UTF-8 bytes, so this is a byte limit rather than a character limit.
+SQLITE_MAX_LENGTH = 1_000_000_000
 
 # Names that refer to a rowid table's implicit integer primary key. These are
 # valid primary key targets even though they are not listed among a table's
@@ -467,6 +472,65 @@ class InvalidColumns(Exception):
 
 class TransactionError(Exception):
     "Operation cannot be performed while a transaction is open"
+
+
+@dataclass(frozen=True)
+class RecordError:
+    """
+    Details about a record that was skipped during a bulk insert.
+
+    ``record_number`` is the 1-based position of the record in the input,
+    regardless of how many batches were used internally.
+    """
+
+    record_number: int
+    field: str | None = None
+    length: int | None = None
+    limit: int | None = None
+    reason: str = ""
+    exception_type: str | None = None
+
+    @property
+    def row_number(self) -> int:
+        "Alias for ``record_number``."
+        return self.record_number
+
+    @property
+    def column(self) -> str | None:
+        "Alias for ``field``."
+        return self.field
+
+    @property
+    def actual_length(self) -> int | None:
+        "Alias for ``length``."
+        return self.length
+
+    @property
+    def max_length(self) -> int | None:
+        "Alias for ``limit``."
+        return self.limit
+
+    def __str__(self) -> str:
+        if self.field is not None and self.length is not None:
+            length = f"length {self.length}"
+            if self.limit is not None:
+                length += f" exceeds limit {self.limit}"
+            return f'record {self.record_number}, field "{self.field}": {length}'
+        if self.field is not None:
+            return f'record {self.record_number}, field "{self.field}": {self.reason}'
+        reason = f": {self.reason}" if self.reason else ""
+        return f"record {self.record_number}{reason}"
+
+
+class ValueTooLongError(sqlite3.DataError):
+    "A TEXT or BLOB value is larger than SQLite can represent."
+
+    def __init__(self, error: RecordError):
+        self.error = error
+        super().__init__(str(error))
+
+
+FieldTooLongError = ValueTooLongError
 
 
 class DescIndex(str):
@@ -984,6 +1048,32 @@ class Database:
             # library and identically across connection modes
             self.conn.execute("COMMIT")
         return cursor
+
+    def _execute_with_lock_retry(self, operation: Callable[[], T]) -> T:
+        """
+        Run ``operation`` again when SQLite reports that another writer holds
+        the database lock.
+
+        sqlite3 already waits for the configured ``timeout`` (five seconds by
+        default) for ordinary writer contention. This adds a bounded retry for
+        the cases where SQLite reports SQLITE_BUSY immediately, notably a stale
+        snapshot in WAL mode. The operation must roll back its own transaction
+        before raising - ``atomic()`` does this for the bulk insert paths.
+        """
+        deadline = time.monotonic() + 30
+        delay = 0.01
+        while True:
+            try:
+                return operation()
+            except sqlite3.OperationalError as ex:
+                message = str(ex).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.25)
 
     def executescript(self, sql: str) -> sqlite3.Cursor:
         """
@@ -2315,6 +2405,8 @@ class Table(Queryable):
         strict: bool = False,
     ):
         super().__init__(db, name)
+        #: Records skipped by the most recent insert_all()/upsert_all() call.
+        self.last_errors: list[RecordError] = []
         self._defaults = {
             "pk": pk,
             "foreign_keys": foreign_keys,
@@ -2342,6 +2434,11 @@ class Table(Queryable):
                 else " ({})".format(", ".join(c.name for c in self.columns))
             ),
         )
+
+    @property
+    def last_insert_errors(self) -> list[RecordError]:
+        "Alias for :attr:`last_errors`."
+        return self.last_errors
 
     @property
     def count(self) -> int:
@@ -4393,6 +4490,63 @@ class Table(Queryable):
             if col.notnull and col.default_value is None
         ]
 
+    def _record_oversize_errors(
+        self,
+        record: dict[str, Any] | Sequence[Any],
+        record_number: int,
+        *,
+        list_mode: bool,
+        column_names: list[str],
+        max_length: int,
+    ) -> list[RecordError]:
+        if list_mode:
+            values = [
+                (column_names[index], value)
+                for index, value in enumerate(record)
+                if index < len(column_names)
+            ]
+        else:
+            values = [(str(key), value) for key, value in record.items()]
+        errors = []
+        for field, value in values:
+            length = _value_length(value)
+            if length is not None and length > max_length:
+                errors.append(
+                    RecordError(
+                        record_number=record_number,
+                        field=field,
+                        length=length,
+                        limit=max_length,
+                        reason="value exceeds SQLite's maximum representable length",
+                    )
+                )
+        return errors
+
+    def _handle_record_error(
+        self,
+        error: RecordError,
+        error_policy: str,
+        error_callback: Callable[[RecordError], None] | None,
+    ) -> None:
+        self.last_errors.append(error)
+        if error_callback is not None:
+            error_callback(error)
+        if error_policy == "raise":
+            raise ValueTooLongError(error)
+
+    def _is_record_level_error(self, ex: Exception) -> bool:
+        return isinstance(
+            ex,
+            (
+                sqlite3.IntegrityError,
+                sqlite3.DataError,
+                sqlite3.InterfaceError,
+                sqlite3.ProgrammingError,
+                OverflowError,
+                PrimaryKeyRequired,
+            ),
+        )
+
     def build_insert_queries_and_params(
         self,
         extracts,
@@ -4851,13 +5005,47 @@ class Table(Queryable):
         upsert: bool = False,
         analyze: bool = False,
         strict: bool | Default | None = DEFAULT,
+        on_error: str | bool | Callable[[RecordError], None] | None = None,
+        max_value_length: int | None = None,
     ) -> "Table":
         """
         Like ``.insert()`` but takes a list of records and ensures that the table
         that it creates (if table does not exist) has columns for ALL of that data.
 
         Use ``analyze=True`` to run ``ANALYZE`` after the insert has completed.
+
+        Values larger than SQLite's maximum representable TEXT or BLOB size are
+        rejected individually by default and reported in ``.last_errors``.
+        Remaining valid records are still inserted. Pass ``on_error="raise"``
+        to fail the batch instead, or ``on_error="collect"`` (or a callback)
+        to isolate other record-level errors such as constraint violations too.
+
+        :param on_error: ``"raise"``, ``"collect"`` or a callback that receives
+          each :class:`RecordError`. The default isolates oversized values only.
+        :param max_value_length: Override SQLite's maximum TEXT/BLOB byte length.
         """
+        self.last_errors = []
+        max_value_length = (
+            SQLITE_MAX_LENGTH if max_value_length is None else max_value_length
+        )
+        if max_value_length < 0:
+            raise ValueError("max_value_length must be zero or greater")
+        if callable(on_error):
+            error_policy = "collect"
+            error_callback = on_error
+        elif on_error in (True, "collect", "continue", "skip", "ignore", "report"):
+            error_policy = "collect"
+            error_callback = None
+        elif on_error in (False, "raise", "strict"):
+            error_policy = "raise"
+            error_callback = None
+        elif on_error is None:
+            error_policy = "oversize"
+            error_callback = None
+        else:
+            raise ValueError(
+                'on_error must be "raise", "collect", a callback, True, False or None'
+            )
         pk = self.value_or_default("pk", pk)
         foreign_keys = self.value_or_default("foreign_keys", foreign_keys)
         column_order = self.value_or_default("column_order", column_order)
@@ -4989,9 +5177,35 @@ class Table(Queryable):
                 self.db.execute(f"DELETE FROM {quote_identifier(self.name)};")
         result = None
         required_columns: list[str] | None = None
+        valid_first_record: dict[str, Any] | Sequence[Any] | None = None
         for chunk in chunks(itertools.chain([first_record], records_iter), batch_size):
             chunk = list(chunk)
+            chunk_start_number = num_records_processed + 1
             num_records_processed += len(chunk)
+            if max_value_length is not None:
+                valid_chunk = []
+                for offset, record in enumerate(chunk):
+                    errors = self._record_oversize_errors(
+                        record,
+                        chunk_start_number + offset,
+                        list_mode=list_mode,
+                        column_names=column_names,
+                        max_length=max_value_length,
+                    )
+                    if errors:
+                        for error in errors:
+                            self._handle_record_error(
+                                error, error_policy, error_callback
+                            )
+                    else:
+                        valid_chunk.append(record)
+                chunk = valid_chunk
+            if not chunk:
+                # There was nothing insertable in this batch. If the table does
+                # not exist yet, defer schema creation until the first valid row.
+                continue
+            if valid_first_record is None:
+                valid_first_record = chunk[0]
             if first:
                 if not self.exists():
                     # Use the first batch to derive the table names
@@ -5009,18 +5223,22 @@ class Table(Queryable):
                                     int  # This will be an integer foreign key
                                 )
                     column_types.update(columns or {})
-                    self.create(
-                        column_types,
-                        pk,
-                        foreign_keys,
-                        column_order=column_order,
-                        not_null=not_null,
-                        defaults=defaults,
-                        hash_id=hash_id,
-                        hash_id_columns=hash_id_columns,
-                        extracts=extracts,
-                        strict=strict,
-                    )
+                    def _create_table():
+                        self.create(
+                            column_types,
+                            pk,
+                            foreign_keys,
+                            column_order=column_order,
+                            not_null=not_null,
+                            defaults=defaults,
+                            hash_id=hash_id,
+                            hash_id_columns=hash_id_columns,
+                            extracts=extracts,
+                            strict=strict,
+                            if_not_exists=True,
+                        )
+
+                    self.db._execute_with_lock_retry(_create_table)
                 if list_mode:
                     # In list mode, columns are already known
                     all_columns = list(column_names)
@@ -5062,23 +5280,68 @@ class Table(Queryable):
                 # rather than once for every chunk
                 required_columns = self._not_null_columns_without_default()
 
-            result = self.insert_chunk(
-                alter,
-                extracts,
-                chunk,
-                all_columns,
-                hash_id,
-                hash_id_columns,
-                upsert,
-                pk,
-                not_null,
-                conversions,
-                num_records_processed,
-                replace,
-                ignore,
-                list_mode,
-                required_columns,
-            )
+            def _insert_chunk(records_to_insert):
+                return self.insert_chunk(
+                    alter,
+                    extracts,
+                    records_to_insert,
+                    all_columns,
+                    hash_id,
+                    hash_id_columns,
+                    upsert,
+                    pk,
+                    not_null,
+                    conversions,
+                    num_records_processed,
+                    replace,
+                    ignore,
+                    list_mode,
+                    required_columns,
+                )
+
+            try:
+                result = self.db._execute_with_lock_retry(
+                    lambda: _insert_chunk(chunk)
+                )
+            except Exception as ex:
+                if not (
+                    error_policy == "collect" and self._is_record_level_error(ex)
+                ):
+                    raise
+                if len(chunk) == 1:
+                    self._handle_record_error(
+                        RecordError(
+                            record_number=chunk_start_number,
+                            reason=str(ex),
+                            exception_type=type(ex).__name__,
+                        ),
+                        error_policy,
+                        error_callback,
+                    )
+                else:
+                    # The multi-row statement was rolled back as a unit. Retry
+                    # one record at a time so one bad record cannot discard its
+                    # neighbours. This only runs on the error path.
+                    for offset, record in enumerate(chunk):
+                        try:
+                            result = self.db._execute_with_lock_retry(
+                                lambda record=record: _insert_chunk([record])
+                            )
+                        except Exception as row_ex:
+                            if not self._is_record_level_error(row_ex):
+                                raise
+                            self._handle_record_error(
+                                RecordError(
+                                    record_number=chunk_start_number + offset,
+                                    reason=str(row_ex),
+                                    exception_type=type(row_ex).__name__,
+                                ),
+                                error_policy,
+                                error_callback,
+                            )
+
+        if valid_first_record is not None:
+            first_record = valid_first_record
 
         # If we only handled a single row populate self.last_pk
         if num_records_processed == 1:
@@ -5259,6 +5522,8 @@ class Table(Queryable):
         columns: dict[str, Any] | Default | None = DEFAULT,
         analyze: bool = False,
         strict: bool | Default | None = DEFAULT,
+        on_error: str | bool | Callable[[RecordError], None] | None = None,
+        max_value_length: int | None = None,
     ) -> "Table":
         """
         Like ``.upsert()`` but can be applied to a list of records.
@@ -5280,6 +5545,8 @@ class Table(Queryable):
             upsert=True,
             analyze=analyze,
             strict=strict,
+            on_error=on_error,
+            max_value_length=max_value_length,
         )
 
     def add_missing_columns(self, records: Iterable[dict[str, Any]]) -> "Table":
@@ -5708,6 +5975,35 @@ def jsonify_if_needed(value: object) -> object:
         return str(value)
     else:
         return value
+
+
+def _value_length(value: object) -> int | None:
+    """
+    Return the number of bytes SQLite will use for a TEXT or BLOB value, or
+    ``None`` for values that do not have a size limit.
+
+    Non-ASCII strings are measured in bounded chunks so checking a large value
+    does not require allocating a second full-sized UTF-8 copy.
+    """
+    if isinstance(value, str):
+        if value.isascii():
+            return len(value)
+        total = 0
+        chunk_size = 64 * 1024
+        try:
+            for start in range(0, len(value), chunk_size):
+                total += len(value[start : start + chunk_size].encode("utf-8"))
+        except UnicodeEncodeError:
+            # Let SQLite produce the error for strings that cannot be encoded.
+            return None
+        return total
+    if isinstance(value, memoryview):
+        return value.nbytes
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, (dict, list, tuple)):
+        return _value_length(jsonify_if_needed(value))
+    return None
 
 
 def resolve_extracts(

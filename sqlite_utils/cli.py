@@ -20,6 +20,7 @@ import tabulate
 from click_default_group import DefaultGroup
 
 import sqlite_utils
+import sqlite_utils.db as sqlite_utils_db
 from sqlite_utils import recipes
 from sqlite_utils.db import (
     DEFAULT,
@@ -30,6 +31,7 @@ from sqlite_utils.db import (
     NoTable,
     NoView,
     PrimaryKeyRequired,
+    RecordError,
     quote_identifier,
 )
 from sqlite_utils.plugins import ensure_plugins_loaded, get_plugins, pm
@@ -54,6 +56,51 @@ from .utils import (
 )
 
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
+
+
+def _report_skipped_records(errors: list[RecordError]) -> None:
+    if not errors:
+        return
+    click.echo(
+        "Warning: skipped {} record{} that could not be inserted:".format(
+            len(errors), "" if len(errors) == 1 else "s"
+        ),
+        err=True,
+    )
+    for error in errors:
+        click.echo(f"  {error}", err=True)
+
+
+def _record_oversize_errors(
+    record: dict[str, Any], record_number: int, max_length: int
+) -> list[RecordError]:
+    errors = []
+    for field, value in record.items():
+        length = sqlite_utils_db._value_length(value)
+        if length is not None and length > max_length:
+            errors.append(
+                RecordError(
+                    record_number=record_number,
+                    field=str(field),
+                    length=length,
+                    limit=max_length,
+                    reason="value exceeds SQLite's maximum representable length",
+                )
+            )
+    return errors
+
+
+def _is_bulk_record_error(ex: Exception) -> bool:
+    return isinstance(
+        ex,
+        (
+            sqlite3.IntegrityError,
+            sqlite3.DataError,
+            sqlite3.InterfaceError,
+            sqlite3.ProgrammingError,
+            OverflowError,
+        ),
+    )
 
 
 def _register_db_for_cleanup(db):
@@ -1005,6 +1052,13 @@ def insert_upsert_options(*, require_pk=False):
                 click.option(
                     "--batch-size", type=int, default=100, help="Commit every X records"
                 ),
+                click.option(
+                    "--continue-on-error",
+                    "--skip-invalid",
+                    is_flag=True,
+                    default=False,
+                    help="Skip records that cannot be inserted and report them",
+                ),
                 click.option("--stop-after", type=int, help="Stop after X records"),
                 click.option(
                     "--alter",
@@ -1095,6 +1149,7 @@ def insert_upsert_implementation(
     functions=None,
     strict=False,
     code=None,
+    continue_on_error=False,
 ):
     db = sqlite_utils.Database(path)
     _register_db_for_cleanup(db)
@@ -1131,17 +1186,73 @@ def insert_upsert_implementation(
                 doc_chunks = chunks(docs, batch_size)
             else:
                 doc_chunks = [docs]
+            insert_errors: list[RecordError] = []
+            num_records_processed = 0
             for doc_chunk in doc_chunks:
-                with db.atomic():
-                    db.conn.cursor().executemany(bulk_sql, doc_chunk)
+                doc_chunk = list(doc_chunk)
+                chunk_start_number = num_records_processed + 1
+                num_records_processed += len(doc_chunk)
+                max_length = sqlite_utils_db.SQLITE_MAX_LENGTH
+                valid_chunk = []
+                for offset, doc in enumerate(doc_chunk):
+                    errors = _record_oversize_errors(
+                        doc, chunk_start_number + offset, max_length
+                    )
+                    insert_errors.extend(errors)
+                    if not errors:
+                        valid_chunk.append(doc)
+                doc_chunk = valid_chunk
+                if not doc_chunk:
+                    continue
+
+                def _executemany(records_to_insert):
+                    with db.atomic():
+                        db.conn.cursor().executemany(bulk_sql, records_to_insert)
+
+                try:
+                    db._execute_with_lock_retry(lambda: _executemany(doc_chunk))
+                except Exception as ex:
+                    if not continue_on_error or not _is_bulk_record_error(ex):
+                        raise
+                    if len(doc_chunk) == 1:
+                        insert_errors.append(
+                            RecordError(
+                                record_number=chunk_start_number,
+                                reason=str(ex),
+                                exception_type=type(ex).__name__,
+                            )
+                        )
+                    else:
+                        for offset, doc in enumerate(doc_chunk):
+                            try:
+                                db._execute_with_lock_retry(
+                                    lambda doc=doc: _executemany([doc])
+                                )
+                            except Exception as row_ex:
+                                if not _is_bulk_record_error(row_ex):
+                                    raise
+                                insert_errors.append(
+                                    RecordError(
+                                        record_number=chunk_start_number + offset,
+                                        reason=str(row_ex),
+                                        exception_type=type(row_ex).__name__,
+                                    )
+                                )
+            _report_skipped_records(insert_errors)
             return
 
         # table_names() rather than db.table(), which raises NoTable for
         # views before the error handling below can deal with them
         table_existed_before_insert = table in db.table_names()
         try:
-            db.table(table).insert_all(
-                docs, pk=pk, batch_size=batch_size, alter=alter, **extra_kwargs
+            target_table = db.table(table)
+            target_table.insert_all(
+                docs,
+                pk=pk,
+                batch_size=batch_size,
+                alter=alter,
+                on_error="collect" if continue_on_error else None,
+                **extra_kwargs,
             )
         except (NoTable, InvalidColumns, PrimaryKeyRequired) as e:
             raise click.ClickException(str(e))
@@ -1166,6 +1277,7 @@ def insert_upsert_implementation(
                 )
             else:
                 raise
+        _report_skipped_records(target_table.last_errors)
         # Apply detected types only to a table this command created -
         # transforming a pre-existing table would rewrite its column types
         # and corrupt values such as TEXT zip codes with leading zeros
@@ -1376,6 +1488,7 @@ def insert(
     no_headers,
     encoding,
     batch_size,
+    continue_on_error,
     stop_after,
     alter,
     no_detect_types,
@@ -1484,6 +1597,7 @@ def insert(
             types=types,
             strict=strict,
             code=code,
+            continue_on_error=continue_on_error,
         )
     except UnicodeDecodeError as ex:
         raise click.ClickException(UNICODE_ERROR.format(ex))
@@ -1507,6 +1621,7 @@ def upsert(
     convert,
     imports,
     batch_size,
+    continue_on_error,
     stop_after,
     delimiter,
     quotechar,
@@ -1574,6 +1689,7 @@ def upsert(
             silent=silent,
             strict=strict,
             code=code,
+            continue_on_error=continue_on_error,
         )
     except UnicodeDecodeError as ex:
         raise click.ClickException(UNICODE_ERROR.format(ex))
@@ -1588,6 +1704,13 @@ def upsert(
 @click.argument("sql")
 @click.argument("file", type=click.File("rb"), required=True)
 @click.option("--batch-size", type=int, default=100, help="Commit every X records")
+@click.option(
+    "--continue-on-error",
+    "--skip-invalid",
+    is_flag=True,
+    default=False,
+    help="Skip records that cannot be processed and report them",
+)
 @functions_option
 @import_options
 @load_extension_option
@@ -1596,6 +1719,7 @@ def bulk(
     sql,
     file,
     batch_size,
+    continue_on_error,
     functions,
     flatten,
     nl,
@@ -1657,6 +1781,7 @@ def bulk(
             silent=False,
             bulk_sql=sql,
             functions=functions,
+            continue_on_error=continue_on_error,
         )
     except (OperationalError, sqlite3.IntegrityError) as e:
         raise click.ClickException(str(e))
